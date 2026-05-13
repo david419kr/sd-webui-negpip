@@ -965,6 +965,79 @@ def hook_forward_anima_model(self, module, original_forward):
     forward._negpip_original = original_forward
     return forward
 
+def fit_anima_negpip_mask(mask: torch.Tensor, batch_size: int, token_length: int, device, dtype):
+    if mask is None or not torch.is_tensor(mask):
+        return None
+
+    mask = mask.to(device=device, dtype=dtype)
+    while mask.ndim > 3 and mask.shape[1] == 1:
+        mask = mask.squeeze(1)
+
+    if mask.ndim == 1:
+        mask = mask.view(1, -1, 1)
+    elif mask.ndim == 2:
+        mask = mask.unsqueeze(0)
+
+    if mask.ndim != 3:
+        return None
+
+    if mask.shape[-1] != 1:
+        mask = mask[..., :1]
+
+    if mask.shape[-2] != token_length:
+        if token_length % mask.shape[-2] == 0:
+            mask = mask.repeat(1, token_length // mask.shape[-2], 1)
+        elif mask.shape[-2] > token_length:
+            mask = mask[:, :token_length, :]
+        else:
+            mask = F.pad(mask, (0, 0, 0, token_length - mask.shape[-2]), value=1.0)
+
+    if mask.shape[0] == batch_size:
+        return mask
+
+    if mask.shape[0] == 1:
+        return mask.expand(batch_size, -1, -1)
+
+    repeats = (batch_size + mask.shape[0] - 1) // mask.shape[0]
+    return mask.repeat(repeats, 1, 1)[:batch_size]
+
+def remember_forge_couple_negpip_masks(kwargs: dict):
+    num_conds = len(kwargs) // 2 + 1
+    masks = []
+
+    for i in range(1, num_conds):
+        cond = kwargs.get(f"cond_{i}")
+        if isinstance(cond, dict) and "c_negpip_mask" in cond:
+            mask = cond["c_negpip_mask"]
+            if torch.is_tensor(mask):
+                masks.append(mask[0] if mask.ndim >= 3 else mask)
+                continue
+        masks.append(None)
+
+    if any(mask is not None for mask in masks):
+        ANIMA_HOOK_STATE["forge_couple_negpip_masks"] = masks
+    else:
+        ANIMA_HOOK_STATE.pop("forge_couple_negpip_masks", None)
+
+def patch_forge_couple_anima_compat():
+    try:
+        from lib_couple.anima import AttentionCoupleAnima
+    except Exception:
+        return
+
+    current_patch = AttentionCoupleAnima.patch_dit
+    if getattr(current_patch, "_negpip_compat", False):
+        return
+
+    @wraps(current_patch)
+    def patch_dit(model, base_mask, width: int, height: int, kwargs: dict):
+        remember_forge_couple_negpip_masks(kwargs)
+        return current_patch(model, base_mask, width, height, kwargs)
+
+    patch_dit._negpip_compat = True
+    patch_dit._negpip_original = current_patch
+    AttentionCoupleAnima.patch_dit = staticmethod(patch_dit)
+
 def align_anima_negpip_mask(negpip_mask: torch.Tensor, context: torch.Tensor, transformer_options: dict | None):
     if negpip_mask is None or context is None:
         return None
@@ -1001,15 +1074,28 @@ def align_anima_negpip_mask(negpip_mask: torch.Tensor, context: torch.Tensor, tr
                 num_conds = (expanded_chunks - uncond_chunks) // cond_chunks
                 if num_conds > 0 and (uncond_chunks + cond_chunks * num_conds) * batch_size == context.shape[0]:
                     chunks = negpip_mask.chunk(chunk_count, dim=0)
+                    region_masks = ANIMA_HOOK_STATE.get("forge_couple_negpip_masks") or []
+                    fitted_region_masks = []
+                    if num_conds > 1 and len(region_masks) >= num_conds - 1:
+                        for mask in region_masks[: num_conds - 1]:
+                            fitted_mask = fit_anima_negpip_mask(mask, batch_size, negpip_mask.shape[-2], negpip_mask.device, negpip_mask.dtype)
+                            if fitted_mask is None:
+                                fitted_region_masks = []
+                                break
+                            fitted_region_masks.append(fitted_mask)
+
                     expanded = []
                     for chunk, cond_or_uncond in zip(chunks, cond_or_unconds):
                         expanded.append(chunk)
                         if cond_or_uncond != 1 and num_conds > 1:
-                            expanded.append(torch.ones(
-                                (batch_size * (num_conds - 1), negpip_mask.shape[-2], negpip_mask.shape[-1]),
-                                device=negpip_mask.device,
-                                dtype=negpip_mask.dtype,
-                            ))
+                            if len(fitted_region_masks) == num_conds - 1:
+                                expanded.extend(fitted_region_masks)
+                            else:
+                                expanded.append(torch.ones(
+                                    (batch_size * (num_conds - 1), negpip_mask.shape[-2], negpip_mask.shape[-1]),
+                                    device=negpip_mask.device,
+                                    dtype=negpip_mask.dtype,
+                                ))
                     return torch.cat(expanded, dim=0)
 
     if context.shape[0] > negpip_mask.shape[0]:
@@ -1071,6 +1157,7 @@ def hook_forward_a(self, original_forward):
 def setup_anima_hooks(self, p):
     import backend.sampling.condition as condition_module
     import backend.sampling.sampling_function as sampling_function_module
+    patch_forge_couple_anima_compat()
 
     root_module = p.sd_model.forge_objects.unet.model
     diffusion_model = p.sd_model.forge_objects.unet.model.diffusion_model
