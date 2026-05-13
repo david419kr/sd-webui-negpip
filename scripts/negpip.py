@@ -907,18 +907,23 @@ def hook_compile_conditions_anima(self, condition_module):
     return compile_conditions
 
 def hook_forward_anima_model(self, module, original_forward):
-    def forward(x: torch.Tensor, timesteps: torch.Tensor, context: torch.Tensor, fps: torch.Tensor | None = None, padding_mask: torch.Tensor | None = None, **kwargs):
+    def forward(*args, **kwargs):
+        context = kwargs.get("context", None)
+        if context is None and len(args) >= 3:
+            context = args[2]
+
         transformer_options = kwargs.get("transformer_options", {})
         transformer_options = dict(transformer_options) if transformer_options is not None else {}
 
         negpip_mask = kwargs.get("c_negpip_mask", None)
-        if negpip_mask is None:
+        if negpip_mask is None and context is not None:
             negpip_mask = torch.ones(context.shape[0], context.shape[1], 1, device=context.device, dtype=context.dtype)
 
-        transformer_options["negpip_mask"] = negpip_mask
-        kwargs["transformer_options"] = transformer_options
+        if negpip_mask is not None:
+            transformer_options["negpip_mask"] = negpip_mask
+            kwargs["transformer_options"] = transformer_options
 
-        return original_forward(x, timesteps, context, fps, padding_mask, **kwargs)
+        return original_forward(*args, **kwargs)
 
     return forward
 
@@ -946,7 +951,8 @@ def hook_forward_a(self, module):
         k = module.k_norm(k)
         v = module.v_norm(v)
 
-        if module.is_selfattn and rope_emb is not None:
+        is_self_attn = getattr(module, "is_selfattn", getattr(module, "is_SelfAttn", False))
+        if is_self_attn and rope_emb is not None:
             q = module.apply_rotary_pos_emb(q, rope_emb)
             k = module.apply_rotary_pos_emb(k, rope_emb)
 
