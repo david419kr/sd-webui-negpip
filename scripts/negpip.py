@@ -647,11 +647,32 @@ def hook_forwards_z(self, root_module: torch.nn.Module, remove=False):
                 del module.forward
 
 def hook_forwards_a(self, root_module: torch.nn.Module, remove=False):
-    for name, module in root_module.named_modules():
-        if "cross_attn" in name and module.__class__.__name__ == "SelfCrossAttention":
-            module.forward = hook_forward_a(self, module)
-            if remove:
-                del module.forward
+    from backend.nn.anima import SelfCrossAttention
+
+    original_forward = ANIMA_HOOK_STATE.get("orig_attention_forward", getattr(self, "anima_orig_attention_forward", None))
+
+    if remove:
+        restore_anima_attention_hook(SelfCrossAttention, original_forward)
+        return
+
+    current_forward = SelfCrossAttention.forward
+
+    if getattr(current_forward, "_negpip_anima_attention_hook", False):
+        self.anima_attention_class = SelfCrossAttention
+        self.anima_orig_attention_forward = getattr(current_forward, "_negpip_original", current_forward)
+        return
+
+    if getattr(current_forward, "_couple", False) and hasattr(SelfCrossAttention, "couple_orig_forward"):
+        couple_original = SelfCrossAttention.couple_orig_forward
+        if not getattr(couple_original, "_negpip_anima_attention_hook", False):
+            SelfCrossAttention.couple_orig_forward = hook_forward_a(self, couple_original)
+        self.anima_attention_class = SelfCrossAttention
+        self.anima_orig_attention_forward = getattr(couple_original, "_negpip_original", couple_original)
+        return
+
+    self.anima_attention_class = SelfCrossAttention
+    self.anima_orig_attention_forward = current_forward
+    SelfCrossAttention.forward = hook_forward_a(self, current_forward)
 
 def resetpcache(p):
     cache_names = ("cached_c", "cached_uc", "cached_hr_c", "cached_hr_uc")
@@ -944,17 +965,90 @@ def hook_forward_anima_model(self, module, original_forward):
     forward._negpip_original = original_forward
     return forward
 
-def hook_forward_a(self, module):
-    def forward(x: torch.Tensor, context: torch.Tensor | None = None, rope_emb: torch.Tensor | None = None, transformer_options: dict | None = {}):
+def align_anima_negpip_mask(negpip_mask: torch.Tensor, context: torch.Tensor, transformer_options: dict | None):
+    if negpip_mask is None or context is None:
+        return None
+
+    while negpip_mask.ndim > context.ndim and negpip_mask.shape[1] == 1:
+        negpip_mask = negpip_mask.squeeze(1)
+
+    if negpip_mask.ndim == context.ndim - 1:
+        negpip_mask = negpip_mask.unsqueeze(-1)
+
+    if negpip_mask.ndim != context.ndim:
+        return None
+
+    if negpip_mask.shape[-2] != context.shape[-2]:
+        if context.shape[-2] % negpip_mask.shape[-2] == 0:
+            negpip_mask = negpip_mask.repeat(1, context.shape[-2] // negpip_mask.shape[-2], 1)
+        elif negpip_mask.shape[-2] > context.shape[-2]:
+            negpip_mask = negpip_mask[:, : context.shape[-2], :]
+        else:
+            negpip_mask = F.pad(negpip_mask, (0, 0, 0, context.shape[-2] - negpip_mask.shape[-2]), value=1.0)
+
+    if negpip_mask.shape[0] == context.shape[0]:
+        return negpip_mask
+
+    cond_or_unconds = transformer_options.get("cond_or_uncond", None) if transformer_options else None
+    if cond_or_unconds:
+        chunk_count = len(cond_or_unconds)
+        if negpip_mask.shape[0] % chunk_count == 0:
+            batch_size = negpip_mask.shape[0] // chunk_count
+            cond_chunks = sum(1 for x in cond_or_unconds if x != 1)
+            uncond_chunks = chunk_count - cond_chunks
+            if batch_size > 0 and cond_chunks > 0:
+                expanded_chunks = context.shape[0] // batch_size
+                num_conds = (expanded_chunks - uncond_chunks) // cond_chunks
+                if num_conds > 0 and (uncond_chunks + cond_chunks * num_conds) * batch_size == context.shape[0]:
+                    chunks = negpip_mask.chunk(chunk_count, dim=0)
+                    expanded = []
+                    for chunk, cond_or_uncond in zip(chunks, cond_or_unconds):
+                        expanded.append(chunk)
+                        if cond_or_uncond != 1 and num_conds > 1:
+                            expanded.append(torch.ones(
+                                (batch_size * (num_conds - 1), negpip_mask.shape[-2], negpip_mask.shape[-1]),
+                                device=negpip_mask.device,
+                                dtype=negpip_mask.dtype,
+                            ))
+                    return torch.cat(expanded, dim=0)
+
+    if context.shape[0] > negpip_mask.shape[0]:
+        extra = torch.ones(
+            (context.shape[0] - negpip_mask.shape[0], negpip_mask.shape[-2], negpip_mask.shape[-1]),
+            device=negpip_mask.device,
+            dtype=negpip_mask.dtype,
+        )
+        return torch.cat([negpip_mask, extra], dim=0)
+
+    return negpip_mask[: context.shape[0]]
+
+def restore_anima_attention_hook(attention_class, original_forward):
+    current_forward = attention_class.forward
+    if getattr(current_forward, "_negpip_anima_attention_hook", False):
+        attention_class.forward = original_forward or getattr(current_forward, "_negpip_original", current_forward)
+        return
+
+    if getattr(current_forward, "_couple", False) and hasattr(attention_class, "couple_orig_forward"):
+        couple_original = attention_class.couple_orig_forward
+        if getattr(couple_original, "_negpip_anima_attention_hook", False):
+            attention_class.couple_orig_forward = original_forward or getattr(couple_original, "_negpip_original", couple_original)
+
+def hook_forward_a(self, original_forward):
+    def forward(module, x: torch.Tensor, context: torch.Tensor | None = None, rope_emb: torch.Tensor | None = None, transformer_options: dict | None = {}):
         negpip_mask = transformer_options.get("negpip_mask") if transformer_options else None
+        is_self_attn = getattr(module, "is_selfattn", getattr(module, "is_SelfAttn", False))
+
+        if context is None or negpip_mask is None or is_self_attn:
+            return original_forward(module, x, context=context, rope_emb=rope_emb, transformer_options=transformer_options)
+
+        negpip_mask = align_anima_negpip_mask(negpip_mask, context, transformer_options)
+        if negpip_mask is None:
+            return original_forward(module, x, context=context, rope_emb=rope_emb, transformer_options=transformer_options)
 
         q = module.q_proj(x)
-        context_k = x if context is None else context
+        context_k = context
         context_v = context_k
-        if negpip_mask is not None:
-            while negpip_mask.ndim < context_v.ndim:
-                negpip_mask = negpip_mask.unsqueeze(1)
-            context_v = context_v * negpip_mask.to(context_v)
+        context_v = context_v * negpip_mask.to(context_v)
 
         k = module.k_proj(context_k)
         v = module.v_proj(context_v)
@@ -968,13 +1062,10 @@ def hook_forward_a(self, module):
         k = module.k_norm(k)
         v = module.v_norm(v)
 
-        is_self_attn = getattr(module, "is_selfattn", getattr(module, "is_SelfAttn", False))
-        if is_self_attn and rope_emb is not None:
-            q = module.apply_rotary_pos_emb(q, rope_emb)
-            k = module.apply_rotary_pos_emb(k, rope_emb)
-
         return module.compute_attention(q, k, v, transformer_options=transformer_options)
 
+    forward._negpip_anima_attention_hook = True
+    forward._negpip_original = original_forward
     return forward
 
 def setup_anima_hooks(self, p):
@@ -1023,6 +1114,8 @@ def setup_anima_hooks(self, p):
         "orig_forward": self.anima_orig_forward,
         "orig_compile_conditions": self.anima_orig_compile_conditions,
         "orig_sampling_compile_conditions": self.anima_orig_sampling_compile_conditions,
+        "attention_class": getattr(self, "anima_attention_class", None),
+        "orig_attention_forward": getattr(self, "anima_orig_attention_forward", None),
         "compile_conditions": compile_conditions,
     })
 
