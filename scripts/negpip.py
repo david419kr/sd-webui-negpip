@@ -1019,6 +1019,32 @@ def remember_forge_couple_negpip_masks(kwargs: dict):
     else:
         ANIMA_HOOK_STATE.pop("forge_couple_negpip_masks", None)
 
+def normalize_forge_couple_anima_kwargs(kwargs: dict):
+    if not isinstance(kwargs, dict):
+        return kwargs
+
+    normalized = None
+    num_conds = len(kwargs) // 2 + 1
+
+    for i in range(1, num_conds):
+        cond_key = f"cond_{i}"
+        cond = kwargs.get(cond_key)
+        if not isinstance(cond, dict) or COND_KEY_C not in cond:
+            continue
+
+        crossattn = cond[COND_KEY_C]
+        if not torch.is_tensor(crossattn):
+            continue
+
+        if normalized is None:
+            normalized = dict(kwargs)
+
+        # Forge Couple v7.0.7 expects Anima conds to support cond[0][0].
+        # Keep the NegPiP mask in our side-channel, but pass native-like conds.
+        normalized[cond_key] = [crossattn]
+
+    return normalized if normalized is not None else kwargs
+
 def patch_forge_couple_anima_compat():
     try:
         from lib_couple.anima import AttentionCoupleAnima
@@ -1032,7 +1058,7 @@ def patch_forge_couple_anima_compat():
     @wraps(current_patch)
     def patch_dit(model, base_mask, width: int, height: int, kwargs: dict):
         remember_forge_couple_negpip_masks(kwargs)
-        return current_patch(model, base_mask, width, height, kwargs)
+        return current_patch(model, base_mask, width, height, normalize_forge_couple_anima_kwargs(kwargs))
 
     patch_dit._negpip_compat = True
     patch_dit._negpip_original = current_patch
