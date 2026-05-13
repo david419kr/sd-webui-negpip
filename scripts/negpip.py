@@ -57,7 +57,9 @@ minusgetter = r'\(([^(:)]*):\s*-[\d]+(\.[\d]+)?(?:\s*)\)'
 COND_KEY_C = "crossattn"
 COND_KEY_V = "vector"
 
-class Script(modules.scripts.Script):   
+ANIMA_HOOK_STATE = {"patched": False}
+
+class Script(modules.scripts.Script):
     def __init__(self):
         self.active = False
         self.conds = None
@@ -112,11 +114,18 @@ class Script(modules.scripts.Script):
         return [active]
 
     def process_batch(self, p, active,**kwargs):
+        unload(self,p)
         self.__init__()
         flag = False
 
-        if getattr(shared.opts,OPT_HIDE, False) and not getattr(shared.opts,OPT_ACT, False): return
-        elif not active: return
+        if getattr(shared.opts,OPT_HIDE, False) and not getattr(shared.opts,OPT_ACT, False):
+            resetpcache(p)
+            return
+        elif not active:
+            resetpcache(p)
+            return
+
+        resetpcache(p)
 
         self.rpscript = None
         #get infomation of regponal prompter
@@ -407,7 +416,7 @@ class Script(modules.scripts.Script):
 from pprint import pprint
 
 def unload(self,p):
-    if getattr(self, "anima_patched", False):
+    if getattr(self, "anima_patched", False) or ANIMA_HOOK_STATE.get("patched", False):
         restore_anima_hooks(self, p)
 
     if hasattr(self,"handle"):
@@ -645,10 +654,14 @@ def hook_forwards_a(self, root_module: torch.nn.Module, remove=False):
                 del module.forward
 
 def resetpcache(p):
-    p.cached_c = [None,None]
-    p.cached_uc = [None,None]
-    p.cached_hr_c = [None, None]
-    p.cached_hr_uc = [None, None]
+    cache_names = ("cached_c", "cached_uc", "cached_hr_c", "cached_hr_uc")
+    for name in cache_names:
+        empty_cache = [None, None, None]
+        if hasattr(p, name):
+            setattr(p, name, empty_cache.copy())
+        for cls in type(p).__mro__:
+            if hasattr(cls, name):
+                setattr(cls, name, empty_cache.copy())
 
 
 class SdConditioning(list):
@@ -886,11 +899,11 @@ def hook_get_learned_conditioning_anima(self, model, original_get_learned_condit
             "c_negpip_mask": torch.stack(negpip_mask, dim=0),
         }
 
+    get_learned_conditioning._negpip_anima_hook = True
+    get_learned_conditioning._negpip_original = original_get_learned_conditioning
     return get_learned_conditioning
 
-def hook_compile_conditions_anima(self, condition_module):
-    original_compile_conditions = self.anima_orig_compile_conditions
-
+def hook_compile_conditions_anima(condition_module, original_compile_conditions):
     def compile_conditions(cond):
         if cond is None:
             return None
@@ -904,6 +917,8 @@ def hook_compile_conditions_anima(self, condition_module):
 
         return original_compile_conditions(cond)
 
+    compile_conditions._negpip_anima_hook = True
+    compile_conditions._negpip_original = original_compile_conditions
     return compile_conditions
 
 def hook_forward_anima_model(self, module, original_forward):
@@ -925,6 +940,8 @@ def hook_forward_anima_model(self, module, original_forward):
 
         return original_forward(*args, **kwargs)
 
+    forward._negpip_anima_hook = True
+    forward._negpip_original = original_forward
     return forward
 
 def hook_forward_a(self, module):
@@ -961,51 +978,91 @@ def hook_forward_a(self, module):
     return forward
 
 def setup_anima_hooks(self, p):
-    if getattr(self, "anima_patched", False):
-        return
-
     import backend.sampling.condition as condition_module
     import backend.sampling.sampling_function as sampling_function_module
 
+    root_module = p.sd_model.forge_objects.unet.model
     diffusion_model = p.sd_model.forge_objects.unet.model.diffusion_model
+
+    if ANIMA_HOOK_STATE.get("patched", False):
+        if ANIMA_HOOK_STATE.get("model") is p.sd_model and ANIMA_HOOK_STATE.get("diffusion_model") is diffusion_model:
+            condition_module.compile_conditions = ANIMA_HOOK_STATE["compile_conditions"]
+            sampling_function_module.compile_conditions = ANIMA_HOOK_STATE["compile_conditions"]
+            self.anima_patched = True
+            return
+        restore_anima_hooks(self, p)
 
     self.anima_model = p.sd_model
     self.anima_diffusion_model = diffusion_model
     self.anima_condition_module = condition_module
     self.anima_sampling_function_module = sampling_function_module
 
-    self.anima_orig_get_learned_conditioning = p.sd_model.get_learned_conditioning
-    self.anima_orig_forward = diffusion_model.forward
-    self.anima_orig_compile_conditions = condition_module.compile_conditions
-    self.anima_orig_sampling_compile_conditions = sampling_function_module.compile_conditions
+    self.anima_orig_get_learned_conditioning = getattr(p.sd_model.get_learned_conditioning, "_negpip_original", p.sd_model.get_learned_conditioning)
+    self.anima_orig_forward = getattr(diffusion_model.forward, "_negpip_original", diffusion_model.forward)
+    self.anima_orig_compile_conditions = getattr(condition_module.compile_conditions, "_negpip_original", condition_module.compile_conditions)
+    self.anima_orig_sampling_compile_conditions = getattr(sampling_function_module.compile_conditions, "_negpip_original", sampling_function_module.compile_conditions)
 
     p.sd_model.get_learned_conditioning = hook_get_learned_conditioning_anima(self, p.sd_model, self.anima_orig_get_learned_conditioning)
     diffusion_model.forward = hook_forward_anima_model(self, diffusion_model, self.anima_orig_forward)
 
-    compile_conditions = hook_compile_conditions_anima(self, condition_module)
+    compile_conditions = hook_compile_conditions_anima(condition_module, self.anima_orig_compile_conditions)
     condition_module.compile_conditions = compile_conditions
     sampling_function_module.compile_conditions = compile_conditions
 
-    self.handle = hook_forwards_a(self, p.sd_model.forge_objects.unet.model)
+    self.handle = hook_forwards_a(self, root_module)
     self.anima_patched = True
+    ANIMA_HOOK_STATE.clear()
+    ANIMA_HOOK_STATE.update({
+        "patched": True,
+        "model": p.sd_model,
+        "root_module": root_module,
+        "diffusion_model": diffusion_model,
+        "condition_module": condition_module,
+        "sampling_function_module": sampling_function_module,
+        "orig_get_learned_conditioning": self.anima_orig_get_learned_conditioning,
+        "orig_forward": self.anima_orig_forward,
+        "orig_compile_conditions": self.anima_orig_compile_conditions,
+        "orig_sampling_compile_conditions": self.anima_orig_sampling_compile_conditions,
+        "compile_conditions": compile_conditions,
+    })
 
 def restore_anima_hooks(self, p):
-    if not getattr(self, "anima_patched", False):
+    if not (getattr(self, "anima_patched", False) or ANIMA_HOOK_STATE.get("patched", False)):
         return
 
-    if hasattr(self, "anima_model") and hasattr(self, "anima_orig_get_learned_conditioning"):
-        self.anima_model.get_learned_conditioning = self.anima_orig_get_learned_conditioning
+    state = ANIMA_HOOK_STATE
+    anima_model = state.get("model", getattr(self, "anima_model", None))
+    diffusion_model = state.get("diffusion_model", getattr(self, "anima_diffusion_model", None))
+    condition_module = state.get("condition_module", getattr(self, "anima_condition_module", None))
+    sampling_function_module = state.get("sampling_function_module", getattr(self, "anima_sampling_function_module", None))
+    root_module = state.get("root_module", None)
 
-    if hasattr(self, "anima_diffusion_model") and hasattr(self, "anima_orig_forward"):
-        self.anima_diffusion_model.forward = self.anima_orig_forward
+    if anima_model is not None:
+        current = getattr(anima_model, "get_learned_conditioning", None)
+        if getattr(current, "_negpip_anima_hook", False):
+            anima_model.get_learned_conditioning = state.get("orig_get_learned_conditioning", getattr(self, "anima_orig_get_learned_conditioning", current))
 
-    if hasattr(self, "anima_condition_module") and hasattr(self, "anima_orig_compile_conditions"):
-        self.anima_condition_module.compile_conditions = self.anima_orig_compile_conditions
+    if diffusion_model is not None:
+        current = getattr(diffusion_model, "forward", None)
+        if getattr(current, "_negpip_anima_hook", False):
+            diffusion_model.forward = state.get("orig_forward", getattr(self, "anima_orig_forward", current))
 
-    if hasattr(self, "anima_sampling_function_module") and hasattr(self, "anima_orig_sampling_compile_conditions"):
-        self.anima_sampling_function_module.compile_conditions = self.anima_orig_sampling_compile_conditions
+    if condition_module is not None:
+        current = getattr(condition_module, "compile_conditions", None)
+        if getattr(current, "_negpip_anima_hook", False):
+            condition_module.compile_conditions = state.get("orig_compile_conditions", getattr(self, "anima_orig_compile_conditions", current))
+
+    if sampling_function_module is not None:
+        current = getattr(sampling_function_module, "compile_conditions", None)
+        if getattr(current, "_negpip_anima_hook", False):
+            sampling_function_module.compile_conditions = state.get("orig_sampling_compile_conditions", getattr(self, "anima_orig_sampling_compile_conditions", current))
+
+    if root_module is not None:
+        hook_forwards_a(self, root_module, remove=True)
 
     self.anima_patched = False
+    ANIMA_HOOK_STATE.clear()
+    ANIMA_HOOK_STATE["patched"] = False
 
 class InputAccordionImpl(gr.Checkbox):
     webui_do_not_create_gradio_pyi_thank_you = True
