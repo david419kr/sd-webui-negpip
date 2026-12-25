@@ -104,16 +104,24 @@ class Script(modules.scripts.Script):
 
         toggle.click(fn=f_toggle,inputs=[gr.Checkbox(value = is_img2img, visible = False)],outputs=[toggle])
 
+        moss_v_scaling = gr.Slider(
+            minimum=0.0, maximum=2.0, value=1.0, step=0.1,
+            label="MOSS V-Scaling",
+            info="MOSS only: 0 = standard NegPiP, 1 = direct signed weight, 2 = squared magnitude with the sign preserved.",
+            visible=not opt_hideui,
+        )
+
         self.infotext_fields = [
                 (active, "NegPiP Active"),
+                (moss_v_scaling, "NegPiP V-Scaling"),
         ]
 
         for _,name in self.infotext_fields:
             self.paste_field_names.append(name)
 
-        return [active]
+        return [active, moss_v_scaling]
 
-    def process_batch(self, p, active,**kwargs):
+    def process_batch(self, p, active, moss_v_scaling=1.0, **kwargs):
         unload(self,p)
         self.__init__()
         flag = False
@@ -156,13 +164,27 @@ class Script(modules.scripts.Script):
          
         if forge:
             if type(p.sd_model).__name__ == "ZImage":
-                tokenizer = p.sd_model.text_processing_engine_gemma.tokenize_line
+                engine = getattr(p.sd_model, "text_processing_engine_qwen", None)
+                if engine is None:
+                    engine = p.sd_model.text_processing_engine_gemma
+                tokenizer = getattr(engine, "tokenize_line", lambda line: (None, len(engine.tokenize(line))))
                 self.modeltype = modeltype = "ZImage"
                 input = SdConditioning([""], width=p.width, height=p.height)
-                p.sd_model.text_processing_engine_gemma(input)
+                engine(input)
             elif type(p.sd_model).__name__ == "Anima":
-                tokenizer = p.sd_model.text_processing_engine_anima.tokenize_line
                 self.modeltype = modeltype = "Anima"
+            elif type(p.sd_model).__name__ == "MOSSImage":
+                from negpip_moss import MossNegPiP
+                self.modeltype = "MOSSImage"
+                if not MossNegPiP.any_weighted(p.sd_model, p):
+                    self.active = False
+                    return
+                self.moss_negpip = MossNegPiP(p.sd_model, moss_v_scaling)
+                self.moss_negpip.install()
+                p.extra_generation_params["NegPiP Active"] = True
+                p.extra_generation_params["NegPiP V-Scaling"] = self.moss_negpip.v_scaling
+                print(f"NegPiP enable, MOSS-Image (flyfront 0570f23, V-Scaling={self.moss_negpip.v_scaling})")
+                return
             elif hasattr(p.sd_model, "text_processing_engine_l"):
                 tokenizer = p.sd_model.text_processing_engine_l.tokenize_line
             else:
@@ -362,7 +384,7 @@ class Script(modules.scripts.Script):
        
     def denoiser_callback(self, params: CFGDenoiserParams):
         if debug: print("denoiser_callback",params.sampling_step, params.text_cond.shape)
-        if self.modeltype == "Anima":
+        if self.modeltype in ("Anima", "MOSSImage"):
             return
 
         if self.active:
@@ -416,6 +438,9 @@ class Script(modules.scripts.Script):
 from pprint import pprint
 
 def unload(self,p):
+    if getattr(self, "moss_negpip", None) is not None:
+        self.moss_negpip.restore()
+        self.moss_negpip = None
     if getattr(self, "anima_patched", False) or ANIMA_HOOK_STATE.get("patched", False):
         restore_anima_hooks(self, p)
 
@@ -870,10 +895,15 @@ def hook_forward_f_z(self, module):
     return joint_atten_forward
 
 def build_anima_negpip_mask(text_processing_engine, line, token_length, device, dtype):
-    chunks = text_processing_engine.tokenize_line(line)
-    multipliers = []
-    for chunk in chunks:
-        multipliers.extend(getattr(chunk, "t5_multipliers", []))
+    if hasattr(text_processing_engine.t5_tokenizer, "tokenize_with_weights"):
+        mode = text_processing_engine.emphasis.name
+        chunks = text_processing_engine.t5_tokenizer.tokenize_with_weights(line, disable_weights=mode == "None")
+        multipliers = [1.0 if mode == "Ignore" else weight for chunk in chunks for _, weight in chunk]
+    else:
+        chunks = text_processing_engine.tokenize_line(line)
+        multipliers = []
+        for chunk in chunks:
+            multipliers.extend(getattr(chunk, "t5_multipliers", []))
 
     if len(multipliers) == 0:
         return torch.ones(token_length, device=device, dtype=dtype)
@@ -890,7 +920,9 @@ def build_anima_negpip_mask(text_processing_engine, line, token_length, device, 
     return mask
 
 def hook_get_learned_conditioning_anima(self, model, original_get_learned_conditioning):
-    text_processing_engine = model.text_processing_engine_anima
+    text_processing_engine = getattr(model, "text_processing_engine_qwen", None)
+    if text_processing_engine is None:
+        text_processing_engine = model.text_processing_engine_anima
 
     def get_learned_conditioning(prompt):
         conds = original_get_learned_conditioning(prompt)
